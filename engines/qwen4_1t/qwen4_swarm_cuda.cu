@@ -44,6 +44,7 @@ static __device__ __forceinline__ __nv_bfloat16 __ldg(const __nv_bfloat16* ptr) 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -100,6 +101,8 @@ __host__ __device__ __forceinline__ float sm_opt_sc51_spec_accept_prob(float p_t
         exit(1); \
     } \
 } while (0)
+
+#include "kv_full_stream.cuh"
 
 #define CUBLAS_CHECK(x) do { \
     cublasStatus_t _s = (x); \
@@ -4945,6 +4948,7 @@ struct Qwen4RooflineEngine {
     DenseVramMap     dense_vram;
     VramExpertLRU    vram_lru;
     KvCavityO1       kv_o1;
+    KvFullStream     full_kv;
 
     cublasHandle_t cublas;
     cudaStream_t   stream;
@@ -5297,6 +5301,33 @@ struct Qwen4RooflineEngine {
             char key[512];
             if (!read_all_fd(fd, key, klen) || !read_all_fd(fd, &blen, 8)) { close(fd); return false; }
             key[klen] = '\0';
+            // Keep the immutable embedding table file-backed for the engine lifetime.
+            // A full read + copy otherwise touches almost 2 GiB of anonymous memory.
+            if (nvme_stream_only && strcmp(key, "model.language_model.embed_tokens.weight") == 0) {
+                const off_t pos = lseek(fd, 0, SEEK_CUR);
+                const long page = sysconf(_SC_PAGESIZE);
+                struct stat st;
+                if (blen != (uint64_t)Q4_VOCAB * Q4_DIM * sizeof(__nv_bfloat16) ||
+                    pos < 0 || page <= 0 || fstat(fd, &st) || pos > st.st_size ||
+                    blen > (uint64_t)(st.st_size - pos)) {
+                    close(fd);
+                    return false;
+                }
+                const size_t delta = pos % page;
+                if (delta % alignof(__nv_bfloat16) == 0) {
+                    void* base = mmap(NULL, delta + blen, PROT_READ, MAP_PRIVATE, fd, pos - delta);
+                    if (base != MAP_FAILED) {
+                        if (lseek(fd, (off_t)blen, SEEK_CUR) < 0) {
+                            munmap(base, delta + blen);
+                            close(fd);
+                            return false;
+                        }
+                        h_embed_tokens = (__nv_bfloat16*)((uint8_t*)base + delta);
+                        continue;
+                    }
+                }
+                // Unaligned legacy packs and systems without mmap use the original reader.
+            }
             __nv_bfloat16* buf = (__nv_bfloat16*)xmalloc(blen);
             if (!read_all_fd(fd, buf, blen)) { free(buf); close(fd); return false; }
             store_dense_tensor(key, buf, blen);
@@ -8007,7 +8038,7 @@ struct Qwen4RooflineEngine {
             }
             CUDA_CHECK(cudaMemcpyAsync(d_hyper, h_in_buf, (size_t)C * Q4_HC_DIM * 2u, cudaMemcpyHostToDevice, stream));
 
-            if (kv_mode == KV_MODE_O1) {
+            if (kv_mode == KV_MODE_O1 && !full_kv.host) {
                 kv_o1.prepare_local_ring_for_range(pos_offset, pos_offset + C - 1, stream, copy_stream);
                 if (kv_o1.max_evicted_pid == 0) {
                     kv_o1.retrieve_and_build_page_table(pos_offset + C, stream, copy_stream);
@@ -8042,7 +8073,9 @@ struct Qwen4RooflineEngine {
                     kernel_rmsnorm_1pw<<<C * Q4_ATTN_KV_HEADS, 256, 0, stream>>>(d_k, L.attn_k_norm, d_k, Q4_ATTN_HDIM, Q4_ATTN_HDIM, Q4_RMS_EPS);
                     gemm_bf16(d_x, L.attn_v, d_v, C, Q4_ATTN_KV_HEADS * Q4_ATTN_HDIM, Q4_DIM);
 
-                    if (kv_mode == KV_MODE_O1) {
+                    if (full_kv.host) {
+                        full_kv.attend(kv_o1, kv_o1_full_layer_idx(l), C, d_k, d_v, d_q, d_gate, d_attn_o, stream);
+                    } else if (kv_mode == KV_MODE_O1) {
                         // AG07 + AG02 + SC-044: Store unrotated (pre-RoPE) K + V into Tier-0 Q4_0 / D4 pages;
                         // apply exact AG07 1T->4160 bounded RoPE on-the-fly inside attention!
                         int fl = kv_o1_full_layer_idx(l);
@@ -8088,7 +8121,7 @@ struct Qwen4RooflineEngine {
                 if (mlora_tier1.active) mlora_tier1.apply_layer_bf16(l, 1, d_blk, C, stream);
                 kernel_hc_inject<<<(C * Q4_HC_DIM + 255) / 256, 256, 0, stream>>>(d_hyper, d_blk, d_hc_inj, C, Q4_DIM, Q4_HC);
             }
-            if (kv_mode == KV_MODE_O1) {
+            if (kv_mode == KV_MODE_O1 && !full_kv.host) {
                 kv_o1.seq_len = pos_offset + C;
             }
         }
@@ -8137,7 +8170,7 @@ struct Qwen4RooflineEngine {
 
         int o1_use_branch_delta = (B > 1) ? 1 : 0;
         int o1_delta_idx = pos - root_P;
-        if (kv_mode == KV_MODE_O1) {
+        if (kv_mode == KV_MODE_O1 && !full_kv.host) {
             if (!o1_use_branch_delta) {
                 kv_o1.prepare_local_ring_for_range(pos, pos, stream, copy_stream);
                 kv_o1.retrieve_and_build_page_table(pos + 1, stream, copy_stream);
@@ -8163,7 +8196,9 @@ struct Qwen4RooflineEngine {
                 kernel_rmsnorm_1pw<<<B * Q4_ATTN_KV_HEADS, 256, 0, stream>>>(d_k, L.attn_k_norm, d_k, Q4_ATTN_HDIM, Q4_ATTN_HDIM, Q4_RMS_EPS);
                 gemm_bf16(d_x, L.attn_v, d_v, B, Q4_ATTN_KV_HEADS * Q4_ATTN_HDIM, Q4_DIM);
 
-                if (kv_mode == KV_MODE_O1) {
+                if (full_kv.host) {
+                    full_kv.attend(kv_o1, kv_o1_full_layer_idx(l), B, d_k, d_v, d_q, d_gate, d_attn_o, stream);
+                } else if (kv_mode == KV_MODE_O1) {
                     int fl = kv_o1_full_layer_idx(l);
                     kernel_kv_o1_write_q4_step<<<dim3(B * Q4_ATTN_KV_HEADS, 2), 256, 0, stream>>>(
                         d_k, d_v, kv_o1.d_sink_page, kv_o1.d_local_ring, kv_o1.d_branch_delta,
@@ -8209,7 +8244,7 @@ struct Qwen4RooflineEngine {
             kernel_hc_inject<<<(B * Q4_HC_DIM + 255) / 256, 256, 0, stream>>>(d_hyper, d_blk, d_hc_inj, B, Q4_DIM, Q4_HC);
         }
 
-        if (kv_mode == KV_MODE_O1 && !o1_use_branch_delta) {
+        if (kv_mode == KV_MODE_O1 && !full_kv.host && !o1_use_branch_delta) {
             kv_o1.seq_len = pos + 1;
         }
         if (B == 1) {
@@ -10274,8 +10309,69 @@ struct Qwen4RooflineEngine {
     }
 
 
+    // Greedy single-stream inference. Position in attention comes from the
+    // 64-bit per-layer prefix length. The int sampler step is unused at T=0.
+    int run_full_stdin(const char* dir, uint64_t count, int max_tokens) {
+        static_assert(sizeof(int) == 4, "Input format requires int32");
+        full_kv.start(dir);
+        reset_states();
+        double start = now_sec();
+        int ids[KvFullStream::chunk], token = 0;
+        float lp = 0;
+        for (uint64_t done = 0; done < count;) {
+            int n = (count - done > (uint64_t)prefill_chunk) ? prefill_chunk : (int)(count - done);
+            if (fread(ids, sizeof(int), n, stdin) != (size_t)n) {
+                fprintf(stderr, "Incomplete int32 token stream\n"); return 2;
+            }
+            for (int i = 0; i < n; ++i) {
+                if (ids[i] < 0 || ids[i] >= Q4_VOCAB) {
+                    fprintf(stderr, "Invalid token in input\n"); return 2;
+                }
+            }
+            done += n;
+            forward_prefill_range(ids, n, 0, done == count, token, lp);
+            if (done % 4096 == 0 || done == count)
+                fprintf(stderr, "Full KV prefill %llu / %llu (%.3f s)\n",
+                        (unsigned long long)done, (unsigned long long)count, now_sec() - start);
+        }
+        double prefilled = now_sec();
+        float temp = 0;
+        uint64_t seed = 100003;
+        int* output = (int*)xmalloc((size_t)max_tokens * sizeof(int));
+        int generated = 0;
+        while (true) {
+            output[generated++] = token;
+            if (token == Q4_EOS_ID || token == 248046 || generated == max_tokens) break;
+            int prev = token;
+            forward_decode_step(1, 0, 0, &prev, &temp, &seed, &token, &lp);
+        }
+        double seconds = now_sec() - prefilled;
+        uint64_t processed = count + generated - 1;
+        for (uint64_t length : full_kv.length) {
+            if (length != processed) { fprintf(stderr, "Incomplete KV layer\n"); return 3; }
+        }
+        full_kv.finish();
+        printf("{\"context_mode\":\"full_kv_stream\",\"prompt_tokens\":%llu,\"kv_tokens\":%llu,"
+               "\"o1_vram_kv_mb\":%.2f,\"kv_file_bytes\":%llu,\"layer_tiles\":%llu,"
+               "\"prefill_s\":%.3f,\"decode_s\":%.3f,\"agg_tok_s\":%.3f,\"outputs\":[{\"tokens\":[",
+               (unsigned long long)count, (unsigned long long)processed, kv_o1.vram_mb(),
+               (unsigned long long)(KvFullStream::pages(processed) * KV_O1_ALL_PAGE_BYTES),
+               (unsigned long long)full_kv.tiles, prefilled - start, seconds,
+               generated > 1 && seconds > 0 ? (generated - 1) / seconds : 0.0);
+        for (int i = 0; i < generated; ++i) printf("%s%d", i ? "," : "", output[i]);
+        printf("]}]}\n");
+        free(output);
+        return 0;
+    }
+
     void execute_request(const int* prompt_toks, int P, int branches, int max_tokens, float base_temp) {
         branches = i_max(1, i_min(B_max, branches));
+        if (kv_mode == KV_MODE_O1 && (int64_t)P + i_max(1, max_tokens) - 1 >
+                KV_O1_MAX_PAGES * KV_O1_PAGE_TOKENS) {
+            printf("{\"error\":\"Sparse KV limit exceeded, use --full-kv-stdin DIR COUNT\"}\n");
+            fflush(stdout);
+            return;
+        }
         if (P > P_max) {
             printf("{\"error\":\"prompt_tokens (%d) exceeds --max-prefill (%d)\"}\n", P, P_max);
             fflush(stdout);
@@ -11247,6 +11343,8 @@ int main(int argc, char** argv) {
     const char* mtp3_file = "";
     const char* code_crystal_file = "";
     const char* tokens_csv = "";
+    const char* full_dir = nullptr;
+    uint64_t full_count = 0;
     bool code_pld = true;
     bool code_shortlist = false;
     int branches = 4, max_tokens = 64, max_seq = 512, max_prefill = 256, prefill_chunk = 512;
@@ -11274,6 +11372,15 @@ int main(int argc, char** argv) {
         if (strcmp(a, "--self-test") == 0) mode = 1;
         else if (strcmp(a, "--generate") == 0) mode = 2;
         else if (strcmp(a, "--serve") == 0) mode = 3;
+        else if (strcmp(a, "--full-kv-stdin") == 0) {
+            if (i + 2 >= argc) { fprintf(stderr, "Expected --full-kv-stdin DIR COUNT\n"); return 2; }
+            full_dir = argv[++i];
+            char* end = nullptr;
+            full_count = strtoull(argv[++i], &end, 10);
+            if (*end || !full_count || full_count > KvFullStream::limit || argv[i][0] == '-') {
+                fprintf(stderr, "Expected 1..2^40 input tokens\n"); return 2;
+            }
+        }
         else if (strcmp(a, "--grad-check") == 0) mode = 4;
         else if (strcmp(a, "--expert-e8v") == 0) { expert_e8v = true; expert_q2lm = false; expert_q4 = true; expert_d4 = false; }
         else if (strcmp(a, "--expert-q2lm") == 0) { expert_q2lm = true; expert_e8v = false; expert_q4 = true; expert_d4 = false; }
@@ -11319,15 +11426,27 @@ int main(int argc, char** argv) {
         kv_mode = KV_MODE_O1;
     }
 
+    if (full_dir) {
+        if (spec_draft_k || max_tokens < 1 || full_count + max_tokens - 1 > KvFullStream::limit ||
+            (kv_explicit && kv_mode != KV_MODE_O1)) {
+            fprintf(stderr, "Full KV requires O1 packing, no speculation and <= 2^40 positions\n");
+            return 2;
+        }
+        KvFullStream::check_capacity(full_dir, full_count + max_tokens - 1);
+        mode = 5;
+        branches = 1;
+        kv_mode = KV_MODE_O1;
+    }
     if (mode == 1) return run_self_test();
-    if (mode != 2 && mode != 3 && mode != 4) {
-        fprintf(stderr, "Usage: %s [--self-test | --generate --tokens ... | --serve] [--expert-e8v | --expert-q2lm | --expert-q4 | --expert-d4 | --expert-q8] [--cpu-cold | --no-cpu-cold] [--nvme-stream] [--n3a-skip EPS] [--n3a-entropy-cap H] [--kv-o1 | --kv-q8 | --kv-bf16] [--kv-d4] [--spec-draft K] [--prefill-chunk N] [--vram-cache-mb N] [--pack-file PATH] [--q4-pack-file PATH] [--e8v-pack-file PATH] [--q2lm-pack-file PATH]\n", argv[0]);
+    if (mode != 2 && mode != 3 && mode != 4 && mode != 5) {
+        fprintf(stderr, "Usage: %s [--self-test | --generate --tokens ... | --serve | --full-kv-stdin DIR COUNT] [--expert-e8v | --expert-q2lm | --expert-q4 | --expert-d4 | --expert-q8] [--cpu-cold | --no-cpu-cold] [--nvme-stream] [--n3a-skip EPS] [--n3a-entropy-cap H] [--kv-o1 | --kv-q8 | --kv-bf16] [--kv-d4] [--spec-draft K] [--prefill-chunk N] [--vram-cache-mb N] [--pack-file PATH] [--q4-pack-file PATH] [--e8v-pack-file PATH] [--q2lm-pack-file PATH]\n", argv[0]);
         return 1;
     }
 
     Qwen4RooflineEngine* eng = (Qwen4RooflineEngine*)xmalloc(sizeof(Qwen4RooflineEngine));
     eng->init(model_dir, pack_file, q4_pack_file, branches, max_prefill, max_seq, expert_q4, kv_mode, prefill_chunk, vram_cache_mb, kv_d4, expert_d4, spec_draft_k, funnel_lm, expert_q2lm, q2lm_pack_file, cpu_cold, nvme_stream, dual_quant, think_cap, expert_e8v, e8v_pack_file, n3a_skip_eps, n3a_entropy_cap, mtp3_file, code_pld, code_crystal_file, code_shortlist);
 
+    if (mode == 5) return eng->run_full_stdin(full_dir, full_count, max_tokens);
     if (mode == 2) {
         int* toks = NULL;
         int n_toks = parse_csv_ints(tokens_csv, &toks);

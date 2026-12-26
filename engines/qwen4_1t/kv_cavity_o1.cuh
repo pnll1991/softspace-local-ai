@@ -478,6 +478,7 @@ __device__ __forceinline__ float kv_o1_dequant_elem(
 
 // Write C pre-RoPE K and V tokens [C, 2, 256] into Tier-0 pages (sink + local ring) for layer fl
 // Grid: dim3(C * 2, 2), Block: 256
+template<bool contiguous = false>
 __global__ void kernel_kv_o1_write_q4_prefill(
     const __nv_bfloat16* __restrict__ k_in,
     const __nv_bfloat16* __restrict__ v_in,
@@ -494,7 +495,9 @@ __global__ void kernel_kv_o1_write_q4_prefill(
     int pos = pos_offset + t_local;
     uint8_t* page_base = NULL;
     int off_in_page = pos & (KV_O1_PAGE_TOKENS - 1);
-    if (pos < KV_O1_SINK_TOKENS) {
+    if constexpr (contiguous) {
+        page_base = d_sink_page + (pos / KV_O1_PAGE_TOKENS) * KV_O1_LAYER_PAGE_BYTES;
+    } else if (pos < KV_O1_SINK_TOKENS) {
         page_base = d_sink_page + (size_t)fl * KV_O1_LAYER_PAGE_BYTES;
     } else {
         int pid = pos / KV_O1_PAGE_TOKENS;
@@ -1027,6 +1030,13 @@ __global__ void kernel_kv_o1_merge_topk(
 // Prefill GQA-8 attention over active Tier-0 page table (Sinks + Retrieved + Local).
 // Q is unrotated (pre-RoPE) in d_q; both Q and K receive exact AG07 bounded RoPE on-the-fly!
 // Grid: dim3(C, KV_O1_KV_HEADS), Block: 256
+// Compute FP32 softmax statistics per tile. Merge in FP64 so equal scores
+// keep contributing even beyond 2^24 keys. Gate and round only once.
+struct KvO1Partial {
+    double maximum, sum, value[KV_O1_HDIM];
+};
+
+template<bool streaming = false>
 __global__ void kernel_kv_o1_attn_prefill_gated(
     const __nv_bfloat16* __restrict__ q_pre,
     const __nv_bfloat16* __restrict__ gate,
@@ -1035,9 +1045,11 @@ __global__ void kernel_kv_o1_attn_prefill_gated(
     const int* __restrict__ page_logical_base,
     int n_pages_active,
     __nv_bfloat16* __restrict__ out,
-    int pos_offset,
+    uint64_t pos_offset,
     uint64_t rope_total_len,
-    int use_d4
+    int use_d4,
+    const uint8_t* tile = nullptr, uint64_t tile_base = 0,
+    KvO1Partial* partial = nullptr, bool last = true
 ) {
     constexpr int kGroup = KV_O1_GQA_GROUP; // 8
     int p = blockIdx.x;
@@ -1046,7 +1058,7 @@ __global__ void kernel_kv_o1_attn_prefill_gated(
     int warp = d >> 5;
     int lane = d & 31;
     int hq_base = hkv * kGroup;
-    int q_logical = pos_offset + p;
+    uint64_t q_logical = pos_offset + p;
     uint64_t eff_total = (rope_total_len > 0ULL) ? rope_total_len : (uint64_t)(q_logical + 1);
 
     __shared__ float s_rope[64];
@@ -1092,13 +1104,13 @@ __global__ void kernel_kv_o1_attn_prefill_gated(
     __shared__ float s_score[kGroup];
 
     for (int pi = 0; pi < n_pages_active; ++pi) {
-        const uint8_t* pg = page_ptrs[pi];
-        int plen = (int)page_lens[pi];
-        int log_base = page_logical_base[pi];
+        const uint8_t* pg = streaming ? tile + pi * KV_O1_LAYER_PAGE_BYTES : page_ptrs[pi];
+        int plen = streaming ? KV_O1_PAGE_TOKENS : (int)page_lens[pi];
+        uint64_t log_base = streaming ? tile_base + pi * KV_O1_PAGE_TOKENS : page_logical_base[pi];
         if (log_base > q_logical) continue;
 
-        int max_t = q_logical - log_base + 1;
-        if (max_t < plen) plen = max_t;
+        uint64_t max_t = q_logical - log_base + 1;
+        if (max_t < (uint64_t)plen) plen = (int)max_t;
         if (plen <= 0) continue;
 
         const uint8_t*  k_qs = pg + KV_O1_LAYER_K_QS_OFF;
@@ -1162,7 +1174,27 @@ __global__ void kernel_kv_o1_attn_prefill_gated(
     #pragma unroll
     for (int g = 0; g < kGroup; ++g) {
         size_t q_off = ((size_t)p * KV_O1_Q_HEADS + (hq_base + g)) * KV_O1_HDIM + d;
-        float res = (l_sum[g] > 0.0f) ? (o_acc[g] / l_sum[g]) : 0.0f;
+        float res;
+        if constexpr (streaming) {
+            KvO1Partial& state = partial[q_off / KV_O1_HDIM];
+            double maximum = m_max[g], sum = l_sum[g], value = o_acc[g];
+            if (tile_base) {
+                double merged = fmax(maximum, state.maximum);
+                double a = exp(state.maximum - merged), b = exp(maximum - merged);
+                sum = state.sum * a + sum * b;
+                value = state.value[d] * a + value * b;
+                maximum = merged;
+                __syncthreads(); // all lanes read the old maximum and sum before updating
+            }
+            if (!last) {
+                if (d == 0) { state.maximum = maximum; state.sum = sum; }
+                state.value[d] = value;
+                continue;
+            }
+            res = sum > 0.0 ? (float)(value / sum) : 0.0f;
+        } else {
+            res = (l_sum[g] > 0.0f) ? (o_acc[g] / l_sum[g]) : 0.0f;
+        }
         float gv = 1.0f / (1.0f + expf(-__bfloat162float(__ldg(gate + q_off))));
         out[q_off] = __float2bfloat16(res * gv);
     }
